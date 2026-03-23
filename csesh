@@ -1,0 +1,523 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLAUDE_DIR="$HOME/.claude"
+HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
+DATA_FILE="$CLAUDE_DIR/cs-data.json"
+SESSIONS_DIR="$CLAUDE_DIR/sessions"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+DIM='\033[2m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+TERM_WIDTH="${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}"
+
+usage() {
+    echo "Usage: csesh [command] [args]"
+    echo ""
+    echo "Commands:"
+    echo "  (none)                  List today's sessions"
+    echo "  list [today|week|all]   List sessions by time range"
+    echo "  run <session-id>        Resume a Claude session"
+    echo "  search <query>          Search sessions by content, project, tags, notes"
+    echo "  show <session-id>       Show full detail for a session"
+    echo "  tag <session-id> <tag>  Add a tag to a session"
+    echo "  note <session-id> <text> Add a note to a session"
+    echo "  tags                    List all tags with session counts"
+    echo "  filter <tag>            Show sessions with a given tag"
+    echo "  register                Auto-register current session (called by hook)"
+    echo "  import                  Import all sessions from history"
+    echo "  help                    Show this help"
+    echo ""
+    echo "Session IDs are the first 8 characters of the full UUID."
+}
+
+# Initialize data file if it doesn't exist
+init_data() {
+    if [[ ! -f "$DATA_FILE" ]]; then
+        echo '{"sessions":{}}' | jq . > "$DATA_FILE"
+    fi
+}
+
+# Build session data from history.jsonl
+cmd_import() {
+    if [[ ! -f "$HISTORY_FILE" ]]; then
+        echo "No history file found at $HISTORY_FILE"
+        exit 1
+    fi
+
+    echo "Importing sessions from history..."
+
+    # Extract unique sessions with their metadata from history
+    local new_sessions_json
+    new_sessions_json=$(jq -s '
+        group_by(.sessionId) |
+        map({
+            key: (.[0].sessionId | split("-") | .[0]),
+            value: {
+                session_id: .[0].sessionId,
+                short_id: (.[0].sessionId | split("-") | .[0]),
+                project: (.[0].project | split("/") | last),
+                started: (.[0].timestamp / 1000 | strftime("%Y-%m-%d %H:%M")),
+                summary: (.[0].display | if length > 80 then .[:80] + "..." else . end),
+                messages: length,
+                tags: [],
+                notes: []
+            }
+        }) | from_entries
+    ' "$HISTORY_FILE")
+
+    # Merge with existing data in a single jq operation — preserves tags/notes
+    local existing
+    existing=$(cat "$DATA_FILE")
+
+    local merged
+    merged=$(echo "$existing" | jq --argjson new_sessions "$new_sessions_json" '
+        .sessions as $old |
+        .sessions = ($new_sessions | to_entries | map(
+            .key as $k | .value as $v |
+            if $old[$k] then
+                # Existing session: update messages/summary but keep tags/notes
+                { key: $k, value: ($v + { tags: $old[$k].tags, notes: $old[$k].notes }) }
+            else
+                # New session
+                { key: $k, value: $v }
+            end
+        ) | from_entries)
+    ')
+
+    echo "$merged" | jq . > "$DATA_FILE"
+
+    local count
+    count=$(echo "$merged" | jq '.sessions | length')
+    echo "Imported/updated $count sessions."
+}
+
+# Format and display a single session line
+format_session() {
+    local short_id="$1" project="$2" msgs="$3" summary="$4" tags="$5"
+
+    local msg_label="msgs"
+    [[ "$msgs" -eq 1 ]] && msg_label="msg "
+
+    # Truncate summary to fit terminal
+    local prefix_len=46
+    local max_summary=$((TERM_WIDTH - prefix_len))
+    if [[ ${#summary} -gt $max_summary ]]; then
+        summary="${summary:0:$((max_summary - 3))}..."
+    fi
+
+    printf "  ${CYAN}%s${NC}  ${GREEN}%-20s${NC} ${DIM}%3s ${msg_label}${NC}  \"%s\"\n" \
+        "$short_id" "$project" "$msgs" "$summary"
+
+    # Show tags if any
+    if [[ -n "$tags" && "$tags" != "[]" && "$tags" != "" ]]; then
+        local tag_str
+        tag_str=$(echo "$tags" | jq -r 'if length > 0 then map("[" + . + "]") | join(" ") else empty end' 2>/dev/null || true)
+        if [[ -n "$tag_str" ]]; then
+            printf "  %40s ${YELLOW}%s${NC}\n" "" "$tag_str"
+        fi
+    fi
+}
+
+cmd_list() {
+    local range="${1:-today}"
+
+    # Determine time filter
+    local since_ts=0
+    case "$range" in
+        today)
+            since_ts=$(date -j -f "%Y-%m-%d %H:%M:%S" "$(date +%Y-%m-%d) 00:00:00" +%s 2>/dev/null || date -d "today 00:00" +%s)
+            since_ts=$((since_ts * 1000))
+            ;;
+        week)
+            since_ts=$(date -j -v-7d +%s 2>/dev/null || date -d "7 days ago" +%s)
+            since_ts=$((since_ts * 1000))
+            ;;
+        all)
+            since_ts=0
+            ;;
+        *)
+            echo "Unknown range: $range (use today, week, or all)"
+            exit 1
+            ;;
+    esac
+
+    # Get sessions from data file, sorted by date descending, grouped by day
+    local sessions
+    sessions=$(jq -r --argjson since "$since_ts" '
+        .sessions | to_entries
+        | map(select(
+            (.value.started | strptime("%Y-%m-%d %H:%M") | mktime) * 1000 >= $since
+        ))
+        | sort_by(.value.started)
+        | reverse
+        | group_by(.value.started | split(" ") | .[0])
+        | .[]
+        | (.[0].value.started | split(" ") | .[0]) as $date
+        | [$date, (. | map({
+            short_id: .key,
+            project: .value.project,
+            messages: .value.messages,
+            summary: .value.summary,
+            tags: .value.tags
+          }))]
+        | @json
+    ' "$DATA_FILE" || true)
+
+    if [[ -z "$sessions" ]]; then
+        echo "No sessions found for range: $range"
+        return
+    fi
+
+    echo "$sessions" | while IFS= read -r day_json; do
+        local date_str
+        date_str=$(echo "$day_json" | jq -r '.[0]')
+        local day_sessions
+        day_sessions=$(echo "$day_json" | jq -c '.[1][]')
+
+        echo ""
+        printf "${BOLD}%s${NC}\n" "$date_str"
+
+        echo "$day_sessions" | while IFS= read -r s; do
+            local sid proj msgs summ tags
+            sid=$(echo "$s" | jq -r '.short_id')
+            proj=$(echo "$s" | jq -r '.project')
+            msgs=$(echo "$s" | jq -r '.messages')
+            summ=$(echo "$s" | jq -r '.summary')
+            tags=$(echo "$s" | jq -c '.tags')
+            format_session "$sid" "$proj" "$msgs" "$summ" "$tags"
+        done
+    done
+    echo ""
+}
+
+cmd_search() {
+    local query="${1:-}"
+    if [[ -z "$query" ]]; then
+        echo "Usage: csesh search <query>"
+        exit 1
+    fi
+
+    local query_lower
+    query_lower=$(echo "$query" | tr '[:upper:]' '[:lower:]')
+
+    local results
+    results=$(jq -r --arg q "$query_lower" '
+        .sessions | to_entries
+        | map(select(
+            (.value.project | ascii_downcase | contains($q)) or
+            (.value.summary | ascii_downcase | contains($q)) or
+            (.value.tags | map(ascii_downcase) | any(contains($q))) or
+            (.value.notes | map(ascii_downcase) | any(contains($q)))
+        ))
+        | sort_by(.value.started) | reverse
+        | .[] | [.key, .value.project, (.value.messages | tostring), .value.summary, (.value.tags | tojson)]
+        | @tsv
+    ' "$DATA_FILE" || true)
+
+    if [[ -z "$results" ]]; then
+        echo "No sessions matching: $query"
+        return
+    fi
+
+    echo ""
+    printf "${BOLD}Search results for: ${NC}%s\n" "$query"
+    echo "$results" | while IFS=$'\t' read -r sid proj msgs summ tags; do
+        format_session "$sid" "$proj" "$msgs" "$summ" "$tags"
+    done
+    echo ""
+}
+
+cmd_show() {
+    local short_id="${1:-}"
+    if [[ -z "$short_id" ]]; then
+        echo "Usage: csesh show <session-id>"
+        exit 1
+    fi
+
+    # Find session by short ID prefix
+    local session
+    session=$(jq -r --arg id "$short_id" '
+        .sessions | to_entries
+        | map(select(.key | startswith($id)))
+        | .[0] // empty
+    ' "$DATA_FILE" || true)
+
+    if [[ -z "$session" ]]; then
+        echo "No session found matching: $short_id"
+        exit 1
+    fi
+
+    local full_id project started summary messages tags notes
+    full_id=$(echo "$session" | jq -r '.value.session_id')
+    project=$(echo "$session" | jq -r '.value.project')
+    started=$(echo "$session" | jq -r '.value.started')
+    summary=$(echo "$session" | jq -r '.value.summary')
+    messages=$(echo "$session" | jq -r '.value.messages')
+    tags=$(echo "$session" | jq -r '.value.tags | if length > 0 then map("[" + . + "]") | join(" ") else "none" end')
+    notes=$(echo "$session" | jq -r '.value.notes | if length > 0 then .[] else empty end' || true)
+
+    echo ""
+    printf "${BOLD}Session: ${CYAN}%s${NC}\n" "$(echo "$session" | jq -r '.key')"
+    printf "  ${DIM}Full ID:${NC}   %s\n" "$full_id"
+    printf "  ${DIM}Project:${NC}   ${GREEN}%s${NC}\n" "$project"
+    printf "  ${DIM}Started:${NC}   %s\n" "$started"
+    printf "  ${DIM}Messages:${NC}  %s\n" "$messages"
+    printf "  ${DIM}Summary:${NC}   %s\n" "$summary"
+    printf "  ${DIM}Tags:${NC}      ${YELLOW}%s${NC}\n" "$tags"
+
+    if [[ -n "$notes" ]]; then
+        printf "  ${DIM}Notes:${NC}\n"
+        echo "$notes" | while IFS= read -r note; do
+            printf "    - %s\n" "$note"
+        done
+    else
+        printf "  ${DIM}Notes:${NC}     none\n"
+    fi
+
+    # Show all messages from this session in history
+    if [[ -f "$HISTORY_FILE" ]]; then
+        local hist_msgs
+        hist_msgs=$(jq -r --arg sid "$full_id" '
+            select(.sessionId == $sid) | .display
+        ' "$HISTORY_FILE" | head -20 || true)
+
+        if [[ -n "$hist_msgs" ]]; then
+            echo ""
+            printf "  ${BOLD}Messages:${NC}\n"
+            echo "$hist_msgs" | while IFS= read -r msg; do
+                local truncated="$msg"
+                if [[ ${#truncated} -gt $((TERM_WIDTH - 8)) ]]; then
+                    truncated="${truncated:0:$((TERM_WIDTH - 11))}..."
+                fi
+                printf "    ${DIM}>${NC} %s\n" "$truncated"
+            done
+        fi
+    fi
+    echo ""
+}
+
+cmd_run() {
+    local short_id="${1:-}"
+    if [[ -z "$short_id" ]]; then
+        echo "Usage: csesh run <session-id>"
+        exit 1
+    fi
+
+    # Find session by short ID prefix
+    local session
+    session=$(jq -r --arg id "$short_id" '
+        .sessions | to_entries
+        | map(select(.key | startswith($id)))
+        | .[0] // empty
+    ' "$DATA_FILE" || true)
+
+    if [[ -z "$session" ]]; then
+        echo "No session found matching: $short_id"
+        exit 1
+    fi
+
+    local full_id project cwd
+    full_id=$(echo "$session" | jq -r '.value.session_id')
+    project=$(echo "$session" | jq -r '.value.project')
+
+    # Find the project directory from history.jsonl
+    cwd=$(jq -r --arg sid "$full_id" 'select(.sessionId == $sid) | .project' "$HISTORY_FILE" | head -1 || true)
+
+    if [[ -z "$cwd" ]]; then
+        echo "Could not find project directory for session $short_id"
+        exit 1
+    fi
+
+    printf "${BOLD}Resuming session ${CYAN}%s${NC} ${BOLD}in ${GREEN}%s${NC}\n" "$short_id" "$project"
+    echo ""
+
+    # Change to project directory and resume the claude session
+    cd "$cwd" 2>/dev/null || {
+        printf "${RED}Project directory not found: %s${NC}\n" "$cwd"
+        exit 1
+    }
+
+    exec claude --resume "$full_id"
+}
+
+cmd_tag() {
+    local short_id="${1:-}"
+    local tag="${2:-}"
+    if [[ -z "$short_id" || -z "$tag" ]]; then
+        echo "Usage: csesh tag <session-id> <tag>"
+        exit 1
+    fi
+
+    # Find matching session key
+    local match
+    match=$(jq -r --arg id "$short_id" '
+        .sessions | keys[] | select(startswith($id))
+    ' "$DATA_FILE" | head -1 || true)
+
+    if [[ -z "$match" ]]; then
+        echo "No session found matching: $short_id"
+        exit 1
+    fi
+
+    # Add tag if not already present
+    jq --arg id "$match" --arg tag "$tag" '
+        if (.sessions[$id].tags | index($tag)) then .
+        else .sessions[$id].tags += [$tag]
+        end
+    ' "$DATA_FILE" > "$DATA_FILE.tmp" && mv "$DATA_FILE.tmp" "$DATA_FILE"
+
+    printf "Added tag ${YELLOW}[%s]${NC} to session ${CYAN}%s${NC}\n" "$tag" "$match"
+}
+
+cmd_note() {
+    local short_id="${1:-}"
+    local note="${2:-}"
+    if [[ -z "$short_id" || -z "$note" ]]; then
+        echo "Usage: csesh note <session-id> \"note text\""
+        exit 1
+    fi
+
+    local match
+    match=$(jq -r --arg id "$short_id" '
+        .sessions | keys[] | select(startswith($id))
+    ' "$DATA_FILE" | head -1 || true)
+
+    if [[ -z "$match" ]]; then
+        echo "No session found matching: $short_id"
+        exit 1
+    fi
+
+    jq --arg id "$match" --arg note "$note" '
+        .sessions[$id].notes += [$note]
+    ' "$DATA_FILE" > "$DATA_FILE.tmp" && mv "$DATA_FILE.tmp" "$DATA_FILE"
+
+    printf "Added note to session ${CYAN}%s${NC}\n" "$match"
+}
+
+cmd_tags() {
+    local tags
+    tags=$(jq -r '
+        [.sessions[].tags[]] | group_by(.) | map({tag: .[0], count: length})
+        | sort_by(.count) | reverse
+        | .[] | "\(.count)\t\(.tag)"
+    ' "$DATA_FILE" || true)
+
+    if [[ -z "$tags" ]]; then
+        echo "No tags yet. Use: csesh tag <session-id> <tag>"
+        return
+    fi
+
+    echo ""
+    printf "${BOLD}Tags:${NC}\n"
+    echo "$tags" | while IFS=$'\t' read -r count tag; do
+        printf "  ${YELLOW}[%-15s${YELLOW}]${NC} %s sessions\n" "$tag" "$count"
+    done
+    echo ""
+}
+
+cmd_filter() {
+    local tag="${1:-}"
+    if [[ -z "$tag" ]]; then
+        echo "Usage: csesh filter <tag>"
+        exit 1
+    fi
+
+    local tag_lower
+    tag_lower=$(echo "$tag" | tr '[:upper:]' '[:lower:]')
+
+    local results
+    results=$(jq -r --arg t "$tag_lower" '
+        .sessions | to_entries
+        | map(select(.value.tags | map(ascii_downcase) | index($t)))
+        | sort_by(.value.started) | reverse
+        | .[] | [.key, .value.project, (.value.messages | tostring), .value.summary, (.value.tags | tojson)]
+        | @tsv
+    ' "$DATA_FILE" || true)
+
+    if [[ -z "$results" ]]; then
+        echo "No sessions with tag: $tag"
+        return
+    fi
+
+    echo ""
+    printf "${BOLD}Sessions tagged ${YELLOW}[%s]${NC}${BOLD}:${NC}\n" "$tag"
+    echo "$results" | while IFS=$'\t' read -r sid proj msgs summ tags; do
+        format_session "$sid" "$proj" "$msgs" "$summ" "$tags"
+    done
+    echo ""
+}
+
+cmd_register() {
+    # Called by session_start hook
+    # Find the most recent session file to get session info
+    local latest_session
+    latest_session=$(ls -t "$SESSIONS_DIR"/*.json 2>/dev/null | head -1 || true)
+
+    if [[ -z "$latest_session" ]]; then
+        return 0
+    fi
+
+    local session_id short_id cwd project started
+    session_id=$(jq -r '.sessionId' "$latest_session")
+    short_id=$(echo "$session_id" | cut -d'-' -f1)
+    cwd=$(jq -r '.cwd' "$latest_session")
+    project=$(basename "$cwd")
+    started=$(jq -r '.startedAt / 1000 | strftime("%Y-%m-%d %H:%M")' "$latest_session")
+
+    # Check if already registered
+    local exists
+    exists=$(jq -r --arg id "$short_id" '.sessions[$id] // empty' "$DATA_FILE" || true)
+
+    if [[ -n "$exists" ]]; then
+        return 0
+    fi
+
+    # Add to data file
+    jq --arg id "$short_id" \
+       --arg sid "$session_id" \
+       --arg proj "$project" \
+       --arg start "$started" \
+    '
+        .sessions[$id] = {
+            session_id: $sid,
+            project: $proj,
+            started: $start,
+            summary: "(new session)",
+            messages: 0,
+            tags: [],
+            notes: []
+        }
+    ' "$DATA_FILE" > "$DATA_FILE.tmp" && mv "$DATA_FILE.tmp" "$DATA_FILE"
+}
+
+main() {
+    init_data
+
+    local cmd="${1:-}"
+    shift 2>/dev/null || true
+
+    case "$cmd" in
+        ""|list)    cmd_list "$@" ;;
+        run)        cmd_run "$@" ;;
+        search)     cmd_search "$@" ;;
+        show)       cmd_show "$@" ;;
+        tag)        cmd_tag "$@" ;;
+        note)       cmd_note "$@" ;;
+        tags)       cmd_tags "$@" ;;
+        filter)     cmd_filter "$@" ;;
+        register)   cmd_register "$@" ;;
+        import)     cmd_import "$@" ;;
+        help|-h|--help) usage ;;
+        *)          echo "Unknown command: $cmd"; usage; exit 1 ;;
+    esac
+}
+
+main "$@"
